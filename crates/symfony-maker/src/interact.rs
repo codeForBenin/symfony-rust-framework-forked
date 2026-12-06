@@ -11,6 +11,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use crate::MakeError;
+use crate::existing;
 use crate::naming::{
     Action, FIELD_TYPE_NAMES, Field, Names, controller_names, parse_methods, path_params, to_snake,
 };
@@ -129,36 +130,56 @@ impl<R: BufRead, W: Write> Prompt<R, W> {
 }
 
 /// `make:entity`: the name if not given, then each property: a name, a
-/// type, and for a relation its target, kind and other side.
+/// type, and for a relation its target, kind and other side. For an
+/// existing entity, a property it has may be replaced or removed. Gives the
+/// name, the `--field` specs and the `--remove` names.
 pub(crate) fn entity(
     project: &Path,
     name: Option<String>,
     prompt: &mut Prompt<impl BufRead, impl Write>,
-) -> Result<(String, Vec<String>), MakeError> {
+) -> Result<(String, Vec<String>, Vec<String>), MakeError> {
     let names = match name {
         Some(name) => Names::parse(&name)?,
         None => prompt.ask_until(
-            "Class name of the entity to create (e.g. Product)",
+            "Class name of the entity to create or update (e.g. Product)",
             None,
             Names::parse,
         )?,
     };
-    for file in [
-        format!("src/Entity/{}.rs", names.snake),
-        format!("src/Repository/{}_repository.rs", names.snake),
-    ] {
-        if project.join(&file).exists() {
-            return Err(MakeError::Exists(file));
+    let entity_file = project.join(format!("src/Entity/{}.rs", names.snake));
+    let exists = entity_file.exists();
+    let mut existing = Vec::new();
+    if exists {
+        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        let entity = read(&entity_file).unwrap_or_default();
+        let repository =
+            read(&project.join(format!("src/Repository/{}_repository.rs", names.snake)));
+        existing = existing::properties(&entity, repository.as_deref(), &names);
+        let mut text = format!(
+            "\n Your entity {} already exists! So let's add some new properties, or change one by entering its name.\n",
+            names.pascal
+        );
+        for property in &existing {
+            text.push_str(&format!("  - {}\n", property.describe()));
         }
+        prompt.say(&text)?;
+    } else {
+        let repository = format!("src/Repository/{}_repository.rs", names.snake);
+        if project.join(&repository).exists() {
+            return Err(MakeError::Exists(repository));
+        }
+        prompt.say(&format!(
+            "\n Entity {}: every entity has `id: u64`. Add its other properties.\n",
+            names.pascal
+        ))?;
     }
     let mut entities = project::entities(project);
-    entities.push(names.pascal.clone());
-    prompt.say(&format!(
-        "\n Entity {}: every entity has `id: u64`. Add its other properties.\n",
-        names.pascal
-    ))?;
+    if !entities.contains(&names.pascal) {
+        entities.push(names.pascal.clone());
+    }
 
     let mut properties: Vec<Property> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
     loop {
         let question = if properties.is_empty() {
             "New property name (press <return> to stop adding fields)"
@@ -177,26 +198,40 @@ pub(crate) fn entity(
             prompt.error(format!("the property `{name}` already exists"))?;
             continue;
         }
-        let property = match field_type(prompt)? {
-            TypeChoice::Plain(ty) => {
-                let nullable = prompt.confirm("Can this field be null (Option<T>)?", false)?;
-                let ty = if nullable {
-                    format!("Option<{ty}>")
-                } else {
-                    ty
-                };
-                Property::Field(Field { name, ty })
+        if let Some(index) = existing.iter().position(|property| property.matches(&name)) {
+            let property = &existing[index];
+            let choice = prompt.ask_until(
+                &format!(
+                    "The property `{}` already exists ({}). Replace it, remove it, or keep it? (replace/remove/keep)",
+                    property.name(),
+                    property.describe()
+                ),
+                Some("keep"),
+                |answer| match answer.to_ascii_lowercase().as_str() {
+                    "replace" | "r" => Ok(Some(true)),
+                    "remove" | "delete" | "d" => Ok(Some(false)),
+                    "keep" | "k" => Ok(None),
+                    _ => Err(MakeError::Answer(
+                        "answer replace, remove or keep".to_owned(),
+                    )),
+                },
+            )?;
+            let Some(replace) = choice else {
+                continue;
+            };
+            let property = existing.remove(index);
+            removed.push(property.name().to_owned());
+            if !replace {
+                prompt.say(&format!(" removed: {}\n", property.name()))?;
+                continue;
             }
-            TypeChoice::Relation(kind) => {
-                Property::Relation(relation(prompt, &names, &entities, &name, kind)?)
-            }
-        };
-        let described = match &property {
-            Property::Field(Field { name, ty }) => format!("{name}: {ty}"),
-            Property::Relation(relation) => relation.spec(),
-        };
-        prompt.say(&format!(" added: {described}\n"))?;
-        properties.push(property);
+            let name = property.name().to_owned();
+            let added = new_property(prompt, &names, &entities, name)?;
+            properties.push(added);
+            continue;
+        }
+        let added = new_property(prompt, &names, &entities, name)?;
+        properties.push(added);
     }
     prompt.say("\n")?;
     let specs = properties
@@ -206,7 +241,42 @@ pub(crate) fn entity(
             Property::Relation(relation) => relation.spec(),
         })
         .collect();
-    Ok((names.pascal, specs))
+    if exists && properties.is_empty() && removed.is_empty() {
+        return Err(MakeError::Answer(format!(
+            "nothing changed: {} stays as it was",
+            names.pascal
+        )));
+    }
+    Ok((names.pascal, specs, removed))
+}
+
+/// The type of the property `name`, asked for, and said back.
+fn new_property(
+    prompt: &mut Prompt<impl BufRead, impl Write>,
+    names: &Names,
+    entities: &[String],
+    name: String,
+) -> Result<Property, MakeError> {
+    let property = match field_type(prompt)? {
+        TypeChoice::Plain(ty) => {
+            let nullable = prompt.confirm("Can this field be null (Option<T>)?", false)?;
+            let ty = if nullable {
+                format!("Option<{ty}>")
+            } else {
+                ty
+            };
+            Property::Field(Field { name, ty })
+        }
+        TypeChoice::Relation(kind) => {
+            Property::Relation(relation(prompt, names, entities, &name, kind)?)
+        }
+    };
+    let described = match &property {
+        Property::Field(Field { name, ty }) => format!("{name}: {ty}"),
+        Property::Relation(relation) => relation.spec(),
+    };
+    prompt.say(&format!(" added: {described}\n"))?;
+    Ok(property)
 }
 
 /// The answer to "Field type".
@@ -544,7 +614,7 @@ mod tests {
         let mut prompt = prompt(
             "\n2fa\nBook\ntitle\n\n\nprice\nf65\n8\nyes\nPageCount\n?\nu32\nmaybe\nno\ntitle\n\n",
         );
-        let (name, specs) = entity(&dir, None, &mut prompt).unwrap();
+        let (name, specs, _) = entity(&dir, None, &mut prompt).unwrap();
         assert_eq!(name, "Book");
         assert_eq!(
             specs,
@@ -576,7 +646,7 @@ mod tests {
             "fans\nManyToMany\nAuthor\n-\n",
             "\n",
         ));
-        let (_, specs) = entity(&dir, Some("Book".to_owned()), &mut prompt).unwrap();
+        let (_, specs, _) = entity(&dir, Some("Book".to_owned()), &mut prompt).unwrap();
         assert_eq!(
             specs,
             [
@@ -595,6 +665,45 @@ mod tests {
         assert!(output.contains("`Tree` is not a relation type"));
         assert!(output.contains("Each Book relates to (has) one Author."));
         assert!(output.contains("Add to AuthorRepository a method giving the Book entities of a Author? Its name, or - for none [find_books]"));
+    }
+
+    #[test]
+    fn an_existing_entity_is_listed_and_its_properties_replaced_or_removed() {
+        let dir = project("existing");
+        std::fs::write(
+            dir.join("src/Entity/post.rs"),
+            "pub struct Post {\n    pub id: u64,\n    /// The ids of its `Author`: a ManyToMany.\n    pub title_ids: Vec<u64>,\n    pub description: Option<String>,\n}\n",
+        )
+        .unwrap();
+        let mut prompt = prompt(concat!(
+            // replaced by a String, after a wrong answer
+            "title\nwhat\nreplace\n\n\n",
+            "description\nremove\n",
+            // kept: nothing changes
+            "\n",
+        ));
+        let (name, specs, removed) = entity(&dir, Some("Post".to_owned()), &mut prompt).unwrap();
+        assert_eq!(name, "Post");
+        assert_eq!(specs, ["title:String"]);
+        assert_eq!(removed, ["title", "description"]);
+        let output = output(prompt);
+        assert!(
+            output.contains("Your entity Post already exists!"),
+            "{output}"
+        );
+        assert!(output.contains("  - title: a ManyToMany to Author, in title_ids"));
+        assert!(output.contains("The property `title` already exists"));
+        assert!(output.contains("answer replace, remove or keep"));
+        assert!(output.contains(" removed: description"));
+
+        // `description` kept, then nothing more.
+        let mut keep = self::prompt("description\nkeep\n\n");
+        assert_eq!(
+            entity(&dir, Some("Post".to_owned()), &mut keep),
+            Err(MakeError::Answer(
+                "nothing changed: Post stays as it was".to_owned()
+            ))
+        );
     }
 
     #[test]
