@@ -90,9 +90,9 @@ fn generated() -> &'static (PathBuf, PathBuf) {
         make_service(&dir, "Mailer", &[]).expect("make:service");
         make_service(&dir, "Notifier", &strings(&["mailer", "Greeter"]))
             .expect("make:service with dependencies");
-        make_entity(&dir, "Product", &strings(&["title", "price:f64"])).expect("make:entity");
+        make_entity(&dir, "Product", &strings(&["title", "price:f64"]), &[]).expect("make:entity");
         for (entity, fields) in RELATED {
-            make_entity(&dir, entity, &strings(fields))
+            make_entity(&dir, entity, &strings(fields), &[])
                 .unwrap_or_else(|error| panic!("make:entity {entity}: {error}"));
         }
         fs::create_dir_all(dir.join("tests")).expect("create tests/");
@@ -246,10 +246,94 @@ fn generated_relations_are_followed_both_ways() {
 }
 
 #[test]
+fn an_existing_entity_is_added_to_and_its_properties_removed() {
+    let dir = project("maker-edited");
+    let make = |entity: &str, fields: &[&str], remove: &[&str]| {
+        make_entity(&dir, entity, &strings(fields), &strings(remove))
+            .unwrap_or_else(|error| panic!("make:entity {entity}: {error}"))
+    };
+    make("Author", &["name"], &[]);
+    make("Book", &["title", "author:ManyToOne<Author>"], &[]);
+    make("Publisher", &["name", "books:OneToMany<Book>"], &[]);
+    let book = || read(&dir.join("src/Entity/book.rs"));
+    let book_repository = || read(&dir.join("src/Repository/book_repository.rs"));
+    let author_repository = || read(&dir.join("src/Repository/author_repository.rs"));
+    let publisher_repository = || read(&dir.join("src/Repository/publisher_repository.rs"));
+    assert!(author_repository().contains("fn find_books("));
+
+    // Replaced: removed, then added with its new type.
+    let report = make("Book", &["title:Option<String>"], &["title"]);
+    assert_eq!(report.updated, ["src/Entity/book.rs"]);
+    assert!(book().contains("pub title: Option<String>,"), "{}", book());
+
+    // A ManyToOne goes with its query and the other side.
+    make("Book", &[], &["author"]);
+    assert!(!book().contains("author_id"), "{}", book());
+    assert!(!book_repository().contains("find_by_author"));
+    let author = author_repository();
+    assert!(
+        !author.contains("find_books") && !author.contains("BookRepository"),
+        "{author}"
+    );
+    assert!(!author.contains("Arc"), "{author}");
+
+    // A OneToMany: its method; the field of Book stays, removed from Book.
+    make("Publisher", &[], &["books"]);
+    let publisher = publisher_repository();
+    assert!(
+        !publisher.contains("find_books") && !publisher.contains("book_repository"),
+        "{publisher}"
+    );
+    assert!(book().contains("publisher_id"));
+    make("Book", &[], &["publisher"]);
+    assert!(!book().contains("publisher_id") && !book_repository().contains("find_by_publisher"));
+
+    // Added to: a field and a relation.
+    make(
+        "Author",
+        &["bio:Option<String>", "books:OneToMany<Book>"],
+        &[],
+    );
+    assert!(read(&dir.join("src/Entity/author.rs")).contains("pub bio: Option<String>,"));
+    assert!(author_repository().contains("fn find_books("));
+    assert!(book().contains("pub author_id: Option<u64>,"));
+
+    assert_eq!(
+        make_entity(&dir, "Book", &[], &[]),
+        Err(MakeError::NothingToChange("Book".to_owned()))
+    );
+    assert_eq!(
+        make_entity(&dir, "Book", &[], &strings(&["isbn"])),
+        Err(MakeError::NoProperty {
+            owner: "Book".to_owned(),
+            property: "isbn".to_owned()
+        })
+    );
+    assert_eq!(
+        make_entity(&dir, "Book", &strings(&["title"]), &[]),
+        Err(MakeError::FieldTaken {
+            owner: "Book".to_owned(),
+            field: "title".to_owned()
+        })
+    );
+
+    let output = Command::new(std::env::var("CARGO").expect("cargo test sets CARGO"))
+        .args(["build", "--color", "never", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(target_dir())
+        .output()
+        .expect("run cargo build");
+    assert_success(&output, "building the edited project");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("warning"), "{stderr}");
+}
+
+#[test]
 fn a_relation_to_an_unknown_entity_changes_no_file() {
     let dir = project("maker-unknown-entity");
     assert_eq!(
-        make_entity(&dir, "Book", &strings(&["author:ManyToOne<Author>"])),
+        make_entity(&dir, "Book", &strings(&["author:ManyToOne<Author>"]), &[]),
         Err(MakeError::UnknownEntity("Author".to_owned()))
     );
     assert!(!dir.join("src/Entity/book.rs").exists());
@@ -260,7 +344,12 @@ fn a_field_type_out_of_the_list_changes_no_file() {
     let dir = project("maker-invalid-type");
     let entities = read(&dir.join("src/Entity/mod.rs"));
     assert_eq!(
-        make_entity(&dir, "Book", &strings(&["title:String }\nfn owned() {}"])),
+        make_entity(
+            &dir,
+            "Book",
+            &strings(&["title:String }\nfn owned() {}"]),
+            &[]
+        ),
         Err(MakeError::InvalidType {
             field: "title".to_owned(),
             ty: "String }\nfn owned() {}".to_owned(),
@@ -274,13 +363,14 @@ fn a_field_type_out_of_the_list_changes_no_file() {
 #[test]
 fn two_repositories_cannot_hold_each_other() {
     let dir = project("maker-cycle");
-    make_entity(&dir, "Author", &[]).expect("make:entity Author");
+    make_entity(&dir, "Author", &[], &[]).expect("make:entity Author");
     let repository = read(&dir.join("src/Repository/author_repository.rs"));
     assert_eq!(
         make_entity(
             &dir,
             "Book",
-            &strings(&["author:ManyToOne<Author>", "fans:OneToMany<Author>"])
+            &strings(&["author:ManyToOne<Author>", "fans:OneToMany<Author>"]),
+            &[]
         ),
         Err(MakeError::DependencyCycle {
             one: "BookRepository".to_owned(),
@@ -295,6 +385,7 @@ fn two_repositories_cannot_hold_each_other() {
         &dir,
         "Book",
         &strings(&["author:ManyToOne<Author.->", "fans:OneToMany<Author>"]),
+        &[],
     )
     .expect("make:entity Book with no other side");
 }
@@ -360,7 +451,7 @@ fn a_failing_command_changes_no_file() {
     fs::remove_file(dir.join("src/Repository/mod.rs")).expect("remove src/Repository/mod.rs");
     let entities = read(&dir.join("src/Entity/mod.rs"));
     assert_eq!(
-        make_entity(&dir, "Product", &[]),
+        make_entity(&dir, "Product", &[], &[]),
         Err(MakeError::Missing("src/Repository/mod.rs".to_owned()))
     );
     assert!(!dir.join("src/Entity/product.rs").exists());

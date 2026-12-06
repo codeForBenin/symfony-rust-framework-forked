@@ -14,20 +14,26 @@
 //!   entities in memory until the persistence component, in
 //!   `src/Repository/<name>_repository.rs`. A field may be a relation to
 //!   another entity, `author:ManyToOne<Author>` (see [`relation`]), which
-//!   adds its queries to both repositories.
+//!   adds its queries to both repositories. On an existing entity, the
+//!   fields are added to it, and `--remove <property>` takes one out with
+//!   what was generated for it (a relation's queries and other side); a
+//!   property both removed and given is replaced.
 //!
 //! Run in a terminal with no name, field, action or dependency given, a
 //! command asks for them, as MakerBundle does: the properties of an entity
 //! and their types (a relation's target, kind and other side included), the
 //! actions of a controller (name, HTTP methods, path), the services and
-//! parameters a service needs. `--no-interaction` (`-n`) asks nothing.
+//! parameters a service needs. For an existing entity, it lists its
+//! properties and asks, for one entered again, whether to replace, remove
+//! or keep it. `--no-interaction` (`-n`) asks nothing.
 //!
 //! They follow the skeleton's layout (PascalCase directories under `src/`,
 //! `crate::kernel::Container`, `config/routes.rs`) and work on the project
 //! `cargo run` runs them from: `CARGO_MANIFEST_DIR`, or else the nearest
 //! directory holding `Cargo.toml` and `src/lib.rs`. A name may be given in
 //! any casing (`ProductCategory`, `product-category`); a file that exists
-//! is never overwritten, and a command that fails changes no file.
+//! is never overwritten (only an entity is edited, as above), and a command
+//! that fails changes no file.
 //! Generated files are formatted with rustfmt when it is installed.
 //!
 //! The commands are `#[service]`s implementing `symfony_console::Command`, so the console
@@ -48,6 +54,7 @@ pub use relation::{OtherSide, Property, Relation, RelationKind};
 #[cfg(debug_assertions)]
 pub use commands::{MakeController, MakeEntity, MakeService};
 
+mod existing;
 mod generate;
 #[cfg(debug_assertions)]
 mod interact;
@@ -76,6 +83,12 @@ pub enum MakeError {
     InvalidType { field: String, ty: String },
     #[error("{0} already exists")]
     Exists(String),
+    #[error(
+        "the entity {0} already exists: add a property with --field, or remove one with --remove"
+    )]
+    NothingToChange(String),
+    #[error("{owner} has no property `{property}`")]
+    NoProperty { owner: String, property: String },
     #[error("{0} not found: the command follows the skeleton's layout")]
     Missing(String),
     #[error("config/routes.rs has no `routes![...]` list")]
@@ -198,8 +211,9 @@ pub mod commands {
     #[service]
     pub struct MakeService;
 
-    /// `make:entity [<Name>] [--field name:Type]...`, asking for its
-    /// properties in a terminal.
+    /// `make:entity [<Name>] [--field name:Type]... [--remove property]...`,
+    /// asking for its properties in a terminal; an existing entity is added
+    /// to.
     #[service]
     pub struct MakeEntity;
 
@@ -272,7 +286,7 @@ pub mod commands {
     impl Command for MakeEntity {
         fn definition(&self) -> clap::Command {
             clap::Command::new("make:entity")
-                .about("Creates an entity in src/Entity/ and its repository in src/Repository/")
+                .about("Creates or updates an entity in src/Entity/ and its repository in src/Repository/")
                 .arg(name_arg("The entity's name, for example Product"))
                 .arg(
                     Arg::new("field")
@@ -282,6 +296,14 @@ pub mod commands {
                         .action(ArgAction::Append)
                         .help("A field besides `id: u64`, for example title or price:f64 (a field is a String unless typed), or a relation: author:ManyToOne<Author>, tags:ManyToMany<Tag>, profile:OneToOne<Profile>, books:OneToMany<Book>; a final ? makes a ManyToOne or a OneToOne nullable, .name names the other side and .- leaves it out"),
                 )
+                .arg(
+                    Arg::new("remove")
+                        .long("remove")
+                        .short('r')
+                        .value_name("PROPERTY")
+                        .action(ArgAction::Append)
+                        .help("A property of the existing entity to take out, with what was generated for it (a relation's queries and other side); given with a --field of the same name, it replaces it"),
+                )
                 .arg(no_interaction_arg(
                     "Asks nothing: the fields are the --field ones",
                 ))
@@ -289,18 +311,19 @@ pub mod commands {
 
         fn run(&self, args: ArgMatches) -> CommandFuture<'_> {
             let fields = values(&args, "field");
+            let remove = values(&args, "remove");
             let name = name(&args);
-            let interactive = interactive(&args, !fields.is_empty());
+            let interactive = interactive(&args, !fields.is_empty() || !remove.is_empty());
             Box::pin(async move {
                 report(project_dir().and_then(|dir| {
                     if !interactive {
                         let name = name.ok_or(MakeError::Answer(
                             "the entity's name is required".to_owned(),
                         ))?;
-                        return super::make_entity(&dir, &name, &fields);
+                        return super::make_entity(&dir, &name, &fields, &remove);
                     }
-                    let (name, fields) = interact::entity(&dir, name, &mut terminal())?;
-                    super::make_entity(&dir, &name, &fields)
+                    let (name, fields, remove) = interact::entity(&dir, name, &mut terminal())?;
+                    super::make_entity(&dir, &name, &fields, &remove)
                 }))
             })
         }

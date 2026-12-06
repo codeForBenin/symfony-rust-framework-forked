@@ -4,11 +4,13 @@
 
 use std::path::Path;
 
+use crate::existing::{self, Existing};
 use crate::naming::{Action, Field, Names, controller_names, path_params};
 use crate::project::{self, Dependency, Injectable, type_name};
 use crate::relation::{Property, Relation, RelationKind};
 use crate::source::{
     Changes, add_arc, add_impl_method, add_struct_field, add_use, field_type, has_method,
+    impl_methods, struct_fields,
 };
 use crate::{MakeError, Report};
 
@@ -357,7 +359,16 @@ fn hold(source: &str, of: &str, entity: &Names) -> Result<String, MakeError> {
 ///
 /// The repository keeps the entities in memory until the persistence
 /// component brings `#[entity]` and `Repository<T>`.
-pub fn make_entity(project: &Path, name: &str, fields: &[String]) -> Result<Report, MakeError> {
+///
+/// If the entity exists, the properties are added to it, after `remove`
+/// (property names) are taken out of it with what was generated for them:
+/// a property given in both is replaced.
+pub fn make_entity(
+    project: &Path,
+    name: &str,
+    fields: &[String],
+    remove: &[String],
+) -> Result<Report, MakeError> {
     let names = Names::parse(name)?;
     let (snake, pascal) = (&names.snake, &names.pascal);
     let properties = fields
@@ -367,6 +378,54 @@ pub fn make_entity(project: &Path, name: &str, fields: &[String]) -> Result<Repo
     let entities = project::entities(project);
     let mut changes = Changes::new(project);
     let mut entity = Entity::default();
+    let entity_file = format!("src/Entity/{snake}.rs");
+    let repository_file = format!("src/Repository/{snake}_repository.rs");
+    let repository = format!("{pascal}Repository");
+    let exists = project.join(&entity_file).exists();
+    let mut removed = Vec::new();
+
+    if exists {
+        if properties.is_empty() && remove.is_empty() {
+            return Err(MakeError::NothingToChange(pascal.clone()));
+        }
+        for name in remove {
+            let current = existing_properties(&changes, &names)?;
+            let property = current
+                .iter()
+                .find(|property| property.matches(name))
+                .ok_or_else(|| MakeError::NoProperty {
+                    owner: pascal.clone(),
+                    property: name.clone(),
+                })?;
+            removed.push(existing::remove(&mut changes, &names, property)?);
+        }
+        let current = existing_properties(&changes, &names)?;
+        for property in &properties {
+            if current.iter().any(|taken| taken.matches(property.name())) {
+                return Err(MakeError::FieldTaken {
+                    owner: pascal.clone(),
+                    field: property.name().to_owned(),
+                });
+            }
+        }
+        // The fields and methods there are count as taken.
+        entity.field_names = struct_fields(&changes.current(&entity_file)?, pascal)
+            .into_iter()
+            .filter(|field| field.name != "id")
+            .map(|field| field.name)
+            .collect();
+        if let Ok(source) = changes.current(&repository_file) {
+            entity.method_names = impl_methods(&source, &repository)
+                .into_iter()
+                .map(|method| method.name)
+                .collect();
+        }
+    } else if let Some(name) = remove.first() {
+        return Err(MakeError::NoProperty {
+            owner: pascal.clone(),
+            property: name.clone(),
+        });
+    }
 
     // A `OneToMany` comes last: it reuses the field of a `ManyToOne` of the
     // same entity to itself, as its other side.
@@ -542,15 +601,31 @@ pub fn make_entity(project: &Path, name: &str, fields: &[String]) -> Result<Repo
         }
         entity.relations.push(note);
     }
-    if let Some(both) = entity
-        .holds
-        .iter()
-        .find(|held| entity.held_by.contains(held))
-    {
-        return Err(MakeError::DependencyCycle {
-            one: format!("{pascal}Repository"),
-            other: format!("{both}Repository"),
-        });
+    // A repository the new one holds must not hold it, nor be given an
+    // other-side method, which would make it hold the new one.
+    let mut holding = entity.holds.clone();
+    if let Ok(source) = changes.current(&repository_file) {
+        holding.extend(held_repositories(&source, &repository));
+    }
+    for held in &holding {
+        let held = Names::parse(held)?;
+        let holds_back = entity.held_by.contains(&held.pascal)
+            || changes
+                .current(&format!("src/Repository/{}_repository.rs", held.snake))
+                .is_ok_and(|source| {
+                    held_repositories(&source, &format!("{}Repository", held.pascal))
+                        .contains(pascal)
+                });
+        if holds_back {
+            return Err(MakeError::DependencyCycle {
+                one: repository.clone(),
+                other: format!("{}Repository", held.pascal),
+            });
+        }
+    }
+
+    if exists {
+        return update_entity(changes, &names, entity, &properties, removed);
     }
 
     let Entity {
@@ -656,5 +731,81 @@ impl {pascal}Repository {{
     next.push(format!(
         "Inject the repository with a field `Arc<{pascal}Repository>`, or get it with `container.get::<{pascal}Repository>()`."
     ));
+    changes.write(next.join("\n "))
+}
+
+/// The properties of the existing entity `names`, as this command has left
+/// it so far.
+fn existing_properties(changes: &Changes, names: &Names) -> Result<Vec<Existing>, MakeError> {
+    let entity = changes.current(&format!("src/Entity/{}.rs", names.snake))?;
+    let repository = changes
+        .current(&format!("src/Repository/{}_repository.rs", names.snake))
+        .ok();
+    Ok(existing::properties(&entity, repository.as_deref(), names))
+}
+
+/// The entities whose repository `repository` (its source) holds.
+fn held_repositories(source: &str, repository: &str) -> Vec<String> {
+    struct_fields(source, repository)
+        .into_iter()
+        .filter_map(|field| {
+            field
+                .ty
+                .strip_prefix("Arc<")?
+                .strip_suffix("Repository>")
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Adds what `entity` gathered to the existing entity `names` and its
+/// repository.
+fn update_entity(
+    mut changes: Changes,
+    names: &Names,
+    entity: Entity,
+    properties: &[Property],
+    removed: Vec<String>,
+) -> Result<Report, MakeError> {
+    let (snake, pascal) = (&names.snake, &names.pascal);
+    let Entity {
+        fields,
+        methods,
+        holds,
+        relations,
+        notes,
+        ..
+    } = entity;
+    if !fields.is_empty() {
+        changes.update(&format!("src/Entity/{snake}.rs"), |source| {
+            add_struct_field(source, pascal, &fields)
+        })?;
+    }
+    if !methods.is_empty() || !holds.is_empty() {
+        let repository = format!("{pascal}Repository");
+        changes.update(&format!("src/Repository/{snake}_repository.rs"), |source| {
+            let mut source = source.to_owned();
+            for held in &holds {
+                source = hold(&source, pascal, &Names::parse(held)?)?;
+            }
+            if !methods.is_empty() {
+                source = add_impl_method(&source, &repository, &methods)?;
+            }
+            Ok(source)
+        })?;
+    }
+    let mut next = removed;
+    for property in properties {
+        if let Property::Field(field) = property {
+            next.push(format!("added: {pascal}.{}: {}", field.name, field.ty));
+        }
+    }
+    next.extend(relations);
+    next.extend(notes);
+    if !fields.is_empty() {
+        next.push(format!(
+            "{pascal} has new fields: give them where a {pascal} is built."
+        ));
+    }
     changes.write(next.join("\n "))
 }

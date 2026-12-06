@@ -248,6 +248,198 @@ pub(crate) fn add_impl_method(source: &str, name: &str, method: &str) -> Result<
     ))
 }
 
+/// An item of a block, with the `///` and `#[...]` lines above it: a field
+/// of a struct or a method of an impl, at the block's indentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Item {
+    /// The field's or the method's name.
+    pub(crate) name: String,
+    /// The field's type; empty for a method.
+    pub(crate) ty: String,
+    /// Its `///` lines, trimmed.
+    pub(crate) docs: Vec<String>,
+    /// The span of its lines in the source, newlines included.
+    start: usize,
+    end: usize,
+    /// Its lines, docs included.
+    pub(crate) text: String,
+}
+
+/// The lines of `source[start..end]`, with their offsets.
+fn lines_at(source: &str, start: usize, end: usize) -> Vec<(usize, &str)> {
+    let mut at = start;
+    source[start..end]
+        .split_inclusive('\n')
+        .map(|line| {
+            let here = at;
+            at += line.len();
+            (here, line)
+        })
+        .collect()
+}
+
+/// The fields of `pub struct <name> { ... }`, `id` included.
+pub(crate) fn struct_fields(source: &str, name: &str) -> Vec<Item> {
+    items(source, &format!("pub struct {name} {{"), |line| {
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        let (field, ty) = line.split_once(':')?;
+        let field = field.trim();
+        let valid =
+            !field.is_empty() && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        valid.then(|| {
+            (
+                field.to_owned(),
+                ty.trim().trim_end_matches(',').trim().to_owned(),
+                false,
+            )
+        })
+    })
+}
+
+/// The methods of `impl <name> { ... }`.
+pub(crate) fn impl_methods(source: &str, name: &str) -> Vec<Item> {
+    items(source, &format!("impl {name} {{"), |line| {
+        let rest = line.strip_prefix("pub ").unwrap_or(line);
+        let rest = rest.strip_prefix("fn ")?;
+        let end = rest.find(['(', '<'])?;
+        Some((rest[..end].to_owned(), String::new(), true))
+    })
+}
+
+/// The items of the block opened by `header`, an item being a line at four
+/// spaces that `parse` reads as a name and a type, and for a method its
+/// body up to the `}` at four spaces.
+fn items(
+    source: &str,
+    header: &str,
+    parse: impl Fn(&str) -> Option<(String, String, bool)>,
+) -> Vec<Item> {
+    let Ok((start, close)) = block(source, header) else {
+        return Vec::new();
+    };
+    let lines = lines_at(source, start, close + 1);
+    let mut found = Vec::new();
+    let mut i = 1;
+    while i < lines.len() {
+        let line = lines[i].1;
+        let content = line.trim_end();
+        let indented = content.strip_prefix("    ").filter(|l| !l.starts_with(' '));
+        let parsed = indented
+            .filter(|l| !l.starts_with("///") && !l.starts_with("#[") && !l.starts_with("//"))
+            .and_then(&parse);
+        let Some((name, ty, body)) = parsed else {
+            i += 1;
+            continue;
+        };
+        let mut first = i;
+        while first > 1 {
+            let above = lines[first - 1].1.trim_end();
+            if above.starts_with("    ///") || above.starts_with("    #[") {
+                first -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut last = i;
+        if body && !content.ends_with('}') {
+            while last + 1 < lines.len() && lines[last].1.trim_end() != "    }" {
+                last += 1;
+            }
+        }
+        let (start, end) = (lines[first].0, lines[last].0 + lines[last].1.len());
+        found.push(Item {
+            name,
+            ty,
+            docs: lines[first..i]
+                .iter()
+                .map(|(_, l)| l.trim().to_owned())
+                .filter(|l| l.starts_with("///"))
+                .collect(),
+            start,
+            end,
+            text: source[start..end].to_owned(),
+        });
+        i = last + 1;
+    }
+    found
+}
+
+/// Removes `item` from `source`, with a blank line next to it: the one
+/// after, or else the one before.
+pub(crate) fn remove_item(source: &str, item: &Item) -> String {
+    let (mut start, mut end) = (item.start, item.end);
+    if source[end..].starts_with('\n') {
+        end += 1;
+    } else if source[..start].ends_with("\n\n") {
+        start -= 1;
+    }
+    format!("{}{}", &source[..start], &source[end..])
+}
+
+/// Removes from the repository `repository` (`AuthorRepository`) the
+/// repository of `held` it holds, if no method uses it anymore, and the
+/// imports that only it used.
+pub(crate) fn release(source: &str, repository: &str, held: &str, held_snake: &str) -> String {
+    let field = format!("{held_snake}_repository");
+    if source.contains(&format!("self.{field}.")) {
+        return source.to_owned();
+    }
+    let mut source = source.to_owned();
+    if let Some(item) = struct_fields(&source, repository)
+        .into_iter()
+        .find(|item| item.name == field)
+    {
+        source = remove_item(&source, &item);
+    }
+    for (line, ident) in [
+        (
+            format!("use crate::repository::{held}Repository;"),
+            format!("{held}Repository"),
+        ),
+        (format!("use crate::entity::{held};"), held.to_owned()),
+    ] {
+        let without: String = source
+            .lines()
+            .filter(|l| l.trim() != line)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        if !uses_ident(&without, &ident) {
+            source = without;
+        }
+    }
+    if !uses_ident(
+        &source
+            .lines()
+            .filter(|l| !l.starts_with("use std::sync"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "Arc",
+    ) {
+        source = source
+            .lines()
+            .filter(|l| l.trim() != "use std::sync::Arc;")
+            .map(|l| {
+                if l.starts_with("use std::sync::{") {
+                    format!("{}\n", l.replace("Arc, ", "").replace(", Arc}", "}"))
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+    }
+    source
+}
+
+/// Whether `source` names `ident`, as a whole word.
+fn uses_ident(source: &str, ident: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    source.match_indices(ident).any(|(at, _)| {
+        let before = source[..at].chars().next_back();
+        let after = source[at + ident.len()..].chars().next();
+        !before.is_some_and(word) && !after.is_some_and(word)
+    })
+}
+
 /// Adds the line `use` (`use crate::entity::Book;`) unless it is there:
 /// after the last `use` of the same root (`std`, `crate`, ...), or of any
 /// root if none; `rustfmt` sorts it among its group.
