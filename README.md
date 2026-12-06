@@ -61,7 +61,7 @@ re-exports the components below.
 | [`symfony-stopwatch`](crates/symfony-stopwatch) | Stopwatch | Named, categorized timings grouped in sections |
 | [`symfony-profiler`](crates/symfony-profiler) | Profiler | Profiles, data collectors, file storage, `debug:profiler` |
 | [`symfony-web-profiler`](crates/symfony-web-profiler) | WebProfilerBundle | Debug toolbar and `/_profiler` pages |
-| [`symfony-maker`](crates/symfony-maker) | MakerBundle | `make:controller`, `make:service`, `make:entity` in debug builds |
+| [`symfony-maker`](crates/symfony-maker) | MakerBundle | `make:controller`, `make:service`, `make:entity` (relations included), interactive in a terminal, in debug builds |
 | [`symfony-clock`](crates/symfony-clock) | Clock | Controllable clock |
 | [`symfony-test`](crates/symfony-test) | WebTestCase | Test client and response assertions |
 | [`symfony-test-macros`](crates/symfony-test-macros) | | `#[symfony::test]` |

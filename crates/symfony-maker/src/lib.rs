@@ -2,16 +2,25 @@
 //! `make:controller`, `make:service` and `make:entity` write the skeleton
 //! of a new file in the application and register it.
 //!
-//! - `make:controller <Name>`: `src/Controller/<name>.rs` with a `GET`
-//!   route, its `pub mod` line in `src/Controller/mod.rs` and its handler
-//!   in the `routes![...]` list of `config/routes.rs`;
-//! - `make:service <Name>`: a `#[service]` struct in
-//!   `src/Service/<name>.rs`, declared and re-exported by
-//!   `src/Service/mod.rs`;
+//! - `make:controller <Name>`: `src/Controller/<name>.rs` with a handler
+//!   per action (`index`, `GET /<name>`, by default), its `pub mod` line in
+//!   `src/Controller/mod.rs` and its handlers in the `routes![...]` list of
+//!   `config/routes.rs`;
+//! - `make:service <Name> [--dependency Service|parameter]...`: a
+//!   `#[service]` struct in `src/Service/<name>.rs` with a field per
+//!   dependency, declared and re-exported by `src/Service/mod.rs`;
 //! - `make:entity <Name> [--field name:Type]...`: the entity in
 //!   `src/Entity/<name>.rs` and its repository, a service keeping the
 //!   entities in memory until the persistence component, in
-//!   `src/Repository/<name>_repository.rs`.
+//!   `src/Repository/<name>_repository.rs`. A field may be a relation to
+//!   another entity, `author:ManyToOne<Author>` (see [`relation`]), which
+//!   adds its queries to both repositories.
+//!
+//! Run in a terminal with no name, field, action or dependency given, a
+//! command asks for them, as MakerBundle does: the properties of an entity
+//! and their types (a relation's target, kind and other side included), the
+//! actions of a controller (name, HTTP methods, path), the services and
+//! parameters a service needs. `--no-interaction` (`-n`) asks nothing.
 //!
 //! They follow the skeleton's layout (PascalCase directories under `src/`,
 //! `crate::kernel::Container`, `config/routes.rs`) and work on the project
@@ -32,13 +41,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use generate::{make_controller, make_entity, make_service};
-pub use naming::{Field, Names};
+pub use naming::{Action, Field, HTTP_METHODS, Names};
+pub use project::{Dependency, Injectable};
+pub use relation::{OtherSide, Property, Relation, RelationKind};
 
 #[cfg(debug_assertions)]
 pub use commands::{MakeController, MakeEntity, MakeService};
 
 mod generate;
+#[cfg(debug_assertions)]
+mod interact;
 mod naming;
+mod project;
+pub mod relation;
 mod source;
 
 /// Why a command wrote nothing.
@@ -54,6 +69,11 @@ pub enum MakeError {
     IdField,
     #[error("the field `{0}` has no type")]
     MissingType(String),
+    #[error(
+        "`{ty}` is not a type for the field `{field}`: use {}, an Option of one of them, or a relation",
+        naming::FIELD_TYPE_NAMES.join(", ")
+    )]
+    InvalidType { field: String, ty: String },
     #[error("{0} already exists")]
     Exists(String),
     #[error("{0} not found: the command follows the skeleton's layout")]
@@ -66,26 +86,53 @@ pub enum MakeError {
         "no project found: run the command with `cargo run`, or from a directory holding `Cargo.toml` and `src/lib.rs`"
     )]
     NoProject,
+    #[error("`{field}` is not a valid relation: {reason}")]
+    InvalidRelation { field: String, reason: String },
+    #[error("the entity {0} does not exist: create it first with make:entity {0}")]
+    UnknownEntity(String),
+    #[error("{owner} already has a field `{field}`")]
+    FieldTaken { owner: String, field: String },
+    #[error("{owner} already has a method `{method}`")]
+    MethodTaken { owner: String, method: String },
+    #[error(
+        "{one} and {other} would hold each other: leave one other side out with `.-`, as in ManyToOne<Author.->"
+    )]
+    DependencyCycle { one: String, other: String },
+    #[error("`{0}` is not an HTTP method")]
+    InvalidMethod(String),
+    #[error("`{path}` is not a valid path: {reason}")]
+    InvalidPath { path: String, reason: String },
+    #[error("the action `{0}` already exists")]
+    ActionTaken(String),
+    #[error(
+        "`{0}` is neither a service of the project nor a parameter of config/services.rs: enter ? to see them"
+    )]
+    UnknownDependency(String),
+    #[error("`{name}` names several services, give one's path: {paths}")]
+    AmbiguousDependency { name: String, paths: String },
+    #[error("{0} cannot depend on itself")]
+    SelfDependency(String),
+    #[error("{0}")]
+    Answer(String),
+    #[error("no answer: nothing was created")]
+    Aborted,
     #[error("{path}: {source}")]
     Io { path: String, source: io::Error },
 }
 
-/// Errors are equal by kind; I/O errors by path and [`io::ErrorKind`].
+/// Errors are equal by kind and message; I/O errors by path and
+/// [`io::ErrorKind`].
 impl PartialEq for MakeError {
     fn eq(&self, other: &Self) -> bool {
-        use MakeError::*;
         match (self, other) {
-            (InvalidName(a), InvalidName(b))
-            | (Keyword(a), Keyword(b))
-            | (MissingType(a), MissingType(b))
-            | (Exists(a), Exists(b))
-            | (Missing(a), Missing(b))
-            | (AlreadyRouted(a), AlreadyRouted(b)) => a == b,
-            (IdField, IdField) | (NoRouteList, NoRouteList) | (NoProject, NoProject) => true,
-            (Io { path: a, source: e }, Io { path: b, source: f }) => {
+            (Self::Io { path: a, source: e }, Self::Io { path: b, source: f }) => {
                 a == b && e.kind() == f.kind()
             }
-            _ => false,
+            (Self::Io { .. }, _) | (_, Self::Io { .. }) => false,
+            _ => {
+                std::mem::discriminant(self) == std::mem::discriminant(other)
+                    && self.to_string() == other.to_string()
+            }
         }
     }
 }
@@ -133,37 +180,54 @@ pub fn project_dir() -> Result<PathBuf, MakeError> {
 #[cfg(debug_assertions)]
 /// The console commands; the container names them by this path.
 pub mod commands {
+    use std::io::{self, IsTerminal};
+
     use clap::{Arg, ArgAction, ArgMatches};
     use symfony_console::{Command, CommandError, CommandFuture};
     use symfony_container::service;
 
+    use super::interact::{self, Prompt};
     use super::{MakeError, Report, project_dir};
 
-    /// `make:controller <Name>`.
+    /// `make:controller [<Name>]`, asking for its actions in a terminal.
     #[service]
     pub struct MakeController;
 
-    /// `make:service <Name>`.
+    /// `make:service [<Name>] [--dependency D]...`, asking for its
+    /// dependencies in a terminal.
     #[service]
     pub struct MakeService;
 
-    /// `make:entity <Name> [--field name:Type]...`.
+    /// `make:entity [<Name>] [--field name:Type]...`, asking for its
+    /// properties in a terminal.
     #[service]
     pub struct MakeEntity;
 
     impl Command for MakeController {
         fn definition(&self) -> clap::Command {
             clap::Command::new("make:controller")
-                .about("Creates a controller with a GET route, listed in config/routes.rs")
+                .about("Creates a controller and its routes, listed in config/routes.rs")
                 .arg(name_arg(
                     "The controller's name, for example Product or ProductController",
+                ))
+                .arg(no_interaction_arg(
+                    "Asks nothing: the controller has one action, GET /<name>",
                 ))
         }
 
         fn run(&self, args: ArgMatches) -> CommandFuture<'_> {
-            let name = name(&args);
+            let (name, interactive) = (name(&args), interactive(&args, false));
             Box::pin(async move {
-                report(project_dir().and_then(|dir| super::make_controller(&dir, &name)))
+                report(project_dir().and_then(|dir| {
+                    if !interactive {
+                        let name = name.ok_or(MakeError::Answer(
+                            "the controller's name is required".to_owned(),
+                        ))?;
+                        return super::make_controller(&dir, &name, &[]);
+                    }
+                    let (name, actions) = interact::controller(&dir, name, &mut terminal())?;
+                    super::make_controller(&dir, &name, &actions)
+                }))
             })
         }
     }
@@ -171,14 +235,36 @@ pub mod commands {
     impl Command for MakeService {
         fn definition(&self) -> clap::Command {
             clap::Command::new("make:service")
-                .about("Creates a #[service] struct in src/Service/")
+                .about("Creates a #[service] struct in src/Service/ and its dependencies")
                 .arg(name_arg("The service's name, for example Mailer"))
+                .arg(
+                    Arg::new("dependency")
+                        .long("dependency")
+                        .short('d')
+                        .value_name("DEPENDENCY")
+                        .action(ArgAction::Append)
+                        .help("A service to inject (Greeter, or its path crate::service::greeter::Greeter) or a parameter of config/services.rs (app_name)"),
+                )
+                .arg(no_interaction_arg(
+                    "Asks nothing: the dependencies are the --dependency ones",
+                ))
         }
 
         fn run(&self, args: ArgMatches) -> CommandFuture<'_> {
+            let dependencies = values(&args, "dependency");
             let name = name(&args);
+            let interactive = interactive(&args, !dependencies.is_empty());
             Box::pin(async move {
-                report(project_dir().and_then(|dir| super::make_service(&dir, &name)))
+                report(project_dir().and_then(|dir| {
+                    if !interactive {
+                        let name = name.ok_or(MakeError::Answer(
+                            "the service's name is required".to_owned(),
+                        ))?;
+                        return super::make_service(&dir, &name, &dependencies);
+                    }
+                    let (name, dependencies) = interact::service(&dir, name, &mut terminal())?;
+                    super::make_service(&dir, &name, &dependencies)
+                }))
             })
         }
     }
@@ -194,31 +280,64 @@ pub mod commands {
                         .short('f')
                         .value_name("NAME:TYPE")
                         .action(ArgAction::Append)
-                        .help("A field besides `id: u64`, for example title or price:f64; a field is a String unless typed"),
+                        .help("A field besides `id: u64`, for example title or price:f64 (a field is a String unless typed), or a relation: author:ManyToOne<Author>, tags:ManyToMany<Tag>, profile:OneToOne<Profile>, books:OneToMany<Book>; a final ? makes a ManyToOne or a OneToOne nullable, .name names the other side and .- leaves it out"),
                 )
+                .arg(no_interaction_arg(
+                    "Asks nothing: the fields are the --field ones",
+                ))
         }
 
         fn run(&self, args: ArgMatches) -> CommandFuture<'_> {
+            let fields = values(&args, "field");
             let name = name(&args);
-            let fields: Vec<String> = args
-                .get_many::<String>("field")
-                .map(|values| values.cloned().collect())
-                .unwrap_or_default();
+            let interactive = interactive(&args, !fields.is_empty());
             Box::pin(async move {
-                report(project_dir().and_then(|dir| super::make_entity(&dir, &name, &fields)))
+                report(project_dir().and_then(|dir| {
+                    if !interactive {
+                        let name = name.ok_or(MakeError::Answer(
+                            "the entity's name is required".to_owned(),
+                        ))?;
+                        return super::make_entity(&dir, &name, &fields);
+                    }
+                    let (name, fields) = interact::entity(&dir, name, &mut terminal())?;
+                    super::make_entity(&dir, &name, &fields)
+                }))
             })
         }
     }
 
     fn name_arg(help: &'static str) -> Arg {
         Arg::new("name")
-            .required(true)
             .value_name("NAME")
+            .help(format!("{help}; asked for in a terminal if missing"))
+    }
+
+    fn no_interaction_arg(help: &'static str) -> Arg {
+        Arg::new("no-interaction")
+            .long("no-interaction")
+            .short('n')
+            .action(ArgAction::SetTrue)
             .help(help)
     }
 
-    fn name(args: &ArgMatches) -> String {
-        args.get_one::<String>("name").cloned().unwrap_or_default()
+    fn name(args: &ArgMatches) -> Option<String> {
+        args.get_one::<String>("name").cloned()
+    }
+
+    fn values(args: &ArgMatches, id: &str) -> Vec<String> {
+        args.get_many::<String>(id)
+            .map(|values| values.cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Questions are asked in a terminal, unless `--no-interaction` or the
+    /// options already say what to make.
+    fn interactive(args: &ArgMatches, given: bool) -> bool {
+        !given && !args.get_flag("no-interaction") && io::stdin().is_terminal()
+    }
+
+    fn terminal() -> Prompt<io::StdinLock<'static>, io::Stdout> {
+        Prompt::new(io::stdin().lock(), io::stdout())
     }
 
     /// Prints the report, or the error: the console hides a command's error

@@ -159,13 +159,35 @@ fn debug_router_lists_name_methods_path_and_handler() {
     assert_eq!(table, &expected[1..]);
 }
 
+/// A duplicate name or a placeholder clash panics while the route table is
+/// evaluated as a constant, and rustc quotes the panic's line in `core`
+/// when the toolchain has the `rust-src` component, as CI installs it: the
+/// frozen messages hold that line. Without the component, say what to
+/// install rather than show a diff of one line.
+fn require_rust_src() {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let output = std::process::Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("run rustc --print sysroot");
+    let sysroot = String::from_utf8(output.stdout).expect("a UTF-8 sysroot");
+    let panic_rs =
+        std::path::Path::new(sysroot.trim()).join("lib/rustlib/src/rust/library/core/src/panic.rs");
+    assert!(
+        panic_rs.is_file(),
+        "these compile-fail cases expect the rust-src component, as CI installs it: run `rustup component add rust-src`"
+    );
+}
+
 #[test]
 fn duplicate_route_names_do_not_compile() {
+    require_rust_src();
     trybuild::TestCases::new().compile_fail("tests/ui/duplicate/*.rs");
 }
 
 #[test]
 fn malformed_routes_do_not_compile() {
+    require_rust_src();
     trybuild::TestCases::new().compile_fail("tests/ui/malformed/*.rs");
 }
 

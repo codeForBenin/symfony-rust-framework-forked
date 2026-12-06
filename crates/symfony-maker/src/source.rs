@@ -32,7 +32,7 @@ impl Changes {
     }
 
     pub(crate) fn create(&mut self, path: &str, content: String) -> Result<(), MakeError> {
-        if self.project.join(path).exists() {
+        if self.project.join(path).exists() || self.files.iter().any(|c| c.path == path) {
             return Err(MakeError::Exists(path.to_owned()));
         }
         self.files.push(Change {
@@ -46,26 +46,41 @@ impl Changes {
 
     /// Adds `pub mod` and `pub use` lines to the module file `path`.
     pub(crate) fn declare(&mut self, path: &str, lines: &[String]) -> Result<(), MakeError> {
-        let source = self.read(path)?;
-        self.files.push(Change {
-            path: path.to_owned(),
-            content: insert_declarations(&source, lines),
-            created: false,
-            format: false,
-        });
-        Ok(())
+        self.update(path, |source| Ok(insert_declarations(source, lines)))
     }
 
     /// Adds `handler` to the `routes![...]` list of `path`.
     pub(crate) fn route(&mut self, path: &str, handler: &str) -> Result<(), MakeError> {
-        let source = self.read(path)?;
+        self.update(path, |source| add_route(source, handler))
+    }
+
+    /// Changes the file `path` of the project, as an earlier change of this
+    /// command left it if there is one.
+    pub(crate) fn update(
+        &mut self,
+        path: &str,
+        change: impl FnOnce(&str) -> Result<String, MakeError>,
+    ) -> Result<(), MakeError> {
+        if let Some(pending) = self.files.iter_mut().find(|c| c.path == path) {
+            pending.content = change(&pending.content)?;
+            return Ok(());
+        }
+        let content = change(&self.read(path)?)?;
         self.files.push(Change {
             path: path.to_owned(),
-            content: add_route(&source, handler)?,
+            content,
             created: false,
-            format: true,
+            format: !path.ends_with("mod.rs"),
         });
         Ok(())
+    }
+
+    /// The file `path` as this command left it so far.
+    pub(crate) fn current(&self, path: &str) -> Result<String, MakeError> {
+        match self.files.iter().find(|c| c.path == path) {
+            Some(pending) => Ok(pending.content.clone()),
+            None => self.read(path),
+        }
     }
 
     fn read(&self, path: &str) -> Result<String, MakeError> {
@@ -175,6 +190,99 @@ pub(crate) fn add_route(source: &str, handler: &str) -> Result<String, MakeError
     ))
 }
 
+/// The span of the block opened by `header` (`pub struct Book {`), from
+/// the header to its closing brace at the start of a line.
+fn block(source: &str, header: &str) -> Result<(usize, usize), MakeError> {
+    let start = source
+        .find(header)
+        .ok_or_else(|| MakeError::Missing(format!("`{}`", header.trim_end_matches(" {"))))?;
+    let close = start
+        + source[start..]
+            .find("\n}")
+            .ok_or_else(|| MakeError::Missing(format!("the end of `{header}`")))?;
+    Ok((start, close))
+}
+
+/// The type of `field` in `pub struct <name> { ... }`, if it has one.
+pub(crate) fn field_type(source: &str, name: &str, field: &str) -> Option<String> {
+    let (start, close) = block(source, &format!("pub struct {name} {{")).ok()?;
+    source[start..close].lines().find_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        line.strip_prefix(field)?
+            .trim_start()
+            .strip_prefix(':')
+            .map(|ty| ty.trim().trim_end_matches(',').trim().to_owned())
+    })
+}
+
+/// Whether `source` has a `fn <name>(`.
+pub(crate) fn has_method(source: &str, name: &str) -> bool {
+    source.contains(&format!("fn {name}("))
+}
+
+/// Adds `field` (lines, indented) at the end of `pub struct <name> {`.
+pub(crate) fn add_struct_field(source: &str, name: &str, field: &str) -> Result<String, MakeError> {
+    let (_, close) = block(source, &format!("pub struct {name} {{"))?;
+    Ok(format!(
+        "{}\n{}{}",
+        &source[..close],
+        field.trim_end_matches('\n'),
+        &source[close..]
+    ))
+}
+
+/// Adds `method` to `impl <name> {`: before its private `fn rows`, where a
+/// generated repository has it, or else at its end.
+pub(crate) fn add_impl_method(source: &str, name: &str, method: &str) -> Result<String, MakeError> {
+    let (start, close) = block(source, &format!("impl {name} {{"))?;
+    let method = method.trim_matches('\n');
+    if let Some(rows) = source[start..close].find("\n    fn rows(") {
+        let at = start + rows;
+        return Ok(format!("{}\n{method}\n{}", &source[..at], &source[at..]));
+    }
+    Ok(format!(
+        "{}\n\n{method}{}",
+        &source[..close],
+        &source[close..]
+    ))
+}
+
+/// Adds the line `use` (`use crate::entity::Book;`) unless it is there:
+/// after the last `use` of the same root (`std`, `crate`, ...), or of any
+/// root if none; `rustfmt` sorts it among its group.
+pub(crate) fn add_use(source: &str, line: &str) -> String {
+    if source.lines().any(|l| l.trim() == line) {
+        return source.to_owned();
+    }
+    let root = line
+        .trim_start_matches("use ")
+        .split("::")
+        .next()
+        .unwrap_or_default();
+    let mut lines: Vec<&str> = source.lines().collect();
+    let same_root = lines
+        .iter()
+        .rposition(|l| l.starts_with(&format!("use {root}::")));
+    let at = same_root
+        .or_else(|| lines.iter().rposition(|l| l.starts_with("use ")))
+        .map_or(0, |last| last + 1);
+    lines.insert(at, line);
+    lines.join("\n") + "\n"
+}
+
+/// Imports `Arc` unless a `use std::sync` line has it.
+pub(crate) fn add_arc(source: &str) -> String {
+    let has_arc = source
+        .lines()
+        .any(|l| l.starts_with("use std::sync") && l.contains("Arc"));
+    if has_arc {
+        source.to_owned()
+    } else {
+        add_use(source, "use std::sync::Arc;")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +331,53 @@ mod tests {
             "routes![\n    a::b, c::d]"
         );
         assert_eq!(add_route("routes![]", "c::d").unwrap(), "routes![c::d]");
+    }
+
+    #[test]
+    fn a_struct_gets_a_field_and_an_impl_a_method() {
+        let entity = "/// Doc.\npub struct Book {\n    pub id: u64,\n}\n";
+        let entity = add_struct_field(entity, "Book", "    pub author_id: Option<u64>,\n").unwrap();
+        assert_eq!(
+            entity,
+            "/// Doc.\npub struct Book {\n    pub id: u64,\n    pub author_id: Option<u64>,\n}\n"
+        );
+        assert_eq!(
+            field_type(&entity, "Book", "author_id").as_deref(),
+            Some("Option<u64>")
+        );
+        assert_eq!(field_type(&entity, "Book", "author"), None);
+        assert_eq!(
+            add_struct_field(&entity, "Author", ""),
+            Err(MakeError::Missing("`pub struct Author`".to_owned()))
+        );
+
+        let repository = "impl R {\n    pub fn a(&self) {}\n\n    fn rows(&self) {}\n}\n";
+        assert_eq!(
+            add_impl_method(repository, "R", "\n    pub fn f(&self) {}\n").unwrap(),
+            "impl R {\n    pub fn a(&self) {}\n\n    pub fn f(&self) {}\n\n    fn rows(&self) {}\n}\n"
+        );
+        assert_eq!(
+            add_impl_method(
+                "impl R {\n    pub fn a(&self) {}\n}\n",
+                "R",
+                "    pub fn f(&self) {}"
+            )
+            .unwrap(),
+            "impl R {\n    pub fn a(&self) {}\n\n    pub fn f(&self) {}\n}\n"
+        );
+        assert!(has_method(repository, "a") && !has_method(repository, "f"));
+    }
+
+    #[test]
+    fn a_use_is_added_once() {
+        let source = "use std::sync::{Mutex, PoisonError};\n\nuse crate::entity::A;\n\nstruct S;\n";
+        let source = add_use(&add_arc(source), "use crate::entity::B;");
+        assert_eq!(
+            source,
+            "use std::sync::{Mutex, PoisonError};\nuse std::sync::Arc;\n\nuse crate::entity::A;\nuse crate::entity::B;\n\nstruct S;\n"
+        );
+        assert_eq!(add_arc(&source), source);
+        assert_eq!(add_use(&source, "use crate::entity::B;"), source);
     }
 
     #[test]

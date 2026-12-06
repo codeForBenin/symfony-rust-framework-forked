@@ -7,7 +7,8 @@ error[E0080]: evaluation panicked: route `post_by_slug` names a placeholder diff
 note: inside `symfony_routing::__private::assert_unique_names`
   --> $RUST/core/src/panic.rs
    |
-   = note: the failure occurred here
+   |         $crate::panicking::panic_display(&$arg);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
    |
   ::: src/lib.rs
    |

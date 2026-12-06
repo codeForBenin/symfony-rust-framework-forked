@@ -78,7 +78,8 @@
 //! - with the `maker` feature, in a debug build, the console has
 //!   `make:controller`, `make:service` and `make:entity` (`symfony::maker`),
 //!   which write a new controller, service or entity into the application's
-//!   sources and register it.
+//!   sources and register it; in a terminal, they ask for its actions,
+//!   dependencies or properties (relations between entities included).
 
 #[cfg(feature = "runtime")]
 pub use symfony_clock as clock;
