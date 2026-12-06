@@ -11,27 +11,38 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use crate::MakeError;
-use crate::naming::{Action, Field, Names, controller_names, parse_methods, path_params, to_snake};
+use crate::naming::{
+    Action, FIELD_TYPE_NAMES, Field, Names, controller_names, parse_methods, path_params, to_snake,
+};
 use crate::project::{self, Injectable};
 use crate::relation::{OtherSide, Property, Relation, RelationKind};
 
-/// The types `make:entity` offers, by number too.
-pub(crate) const FIELD_TYPES: &[(&str, &str)] = &[
-    ("String", "text"),
-    ("bool", "true or false"),
-    ("i32", "signed integer, 32 bits"),
-    ("i64", "signed integer, 64 bits"),
-    ("u32", "unsigned integer, 32 bits"),
-    ("u64", "unsigned integer, 64 bits"),
-    ("f32", "floating-point number, 32 bits"),
-    ("f64", "floating-point number, 64 bits"),
-    ("char", "one character"),
-    ("Vec<String>", "list of texts"),
-    (
-        "relation",
-        "a link to another entity (ManyToOne, OneToMany, ManyToMany, OneToOne)",
-    ),
+/// What each of [`FIELD_TYPE_NAMES`] holds, in the same order.
+const FIELD_TYPE_DESCRIPTIONS: [&str; FIELD_TYPE_NAMES.len()] = [
+    "text",
+    "true or false",
+    "signed integer, 32 bits",
+    "signed integer, 64 bits",
+    "unsigned integer, 32 bits",
+    "unsigned integer, 64 bits",
+    "floating-point number, 32 bits",
+    "floating-point number, 64 bits",
+    "one character",
+    "list of texts",
 ];
+
+/// The types `make:entity` offers, by number too: the field types the
+/// command line takes, then `relation`.
+fn field_types() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FIELD_TYPE_NAMES
+        .iter()
+        .copied()
+        .zip(FIELD_TYPE_DESCRIPTIONS)
+        .chain([(
+            "relation",
+            "a link to another entity (ManyToOne, OneToMany, ManyToMany, OneToOne)",
+        )])
+}
 
 /// A terminal: the questions go to `output`, the answers come from `input`.
 pub(crate) struct Prompt<R, W> {
@@ -213,7 +224,7 @@ fn field_type(prompt: &mut Prompt<impl BufRead, impl Write>) -> Result<TypeChoic
             .ok_or(MakeError::Aborted)?;
         if answer == "?" {
             let mut list = String::from("\n Main types\n");
-            for (i, (ty, description)) in FIELD_TYPES.iter().enumerate() {
+            for (i, (ty, description)) in field_types().enumerate() {
                 list.push_str(&format!("  {:>2}. {ty:<12} {description}\n", i + 1));
             }
             prompt.say(&list)?;
@@ -238,13 +249,12 @@ pub(crate) fn parse_type(answer: &str) -> Option<TypeChoice> {
         "String"
     } else if let Ok(n) = answer.parse::<usize>() {
         n.checked_sub(1)
-            .and_then(|i| FIELD_TYPES.get(i))
-            .map(|(ty, _)| *ty)?
+            .and_then(|i| field_types().nth(i))
+            .map(|(ty, _)| ty)?
     } else {
         let wanted: String = answer.chars().filter(|c| !c.is_whitespace()).collect();
-        FIELD_TYPES
-            .iter()
-            .map(|(ty, _)| *ty)
+        field_types()
+            .map(|(ty, _)| ty)
             .find(|ty| ty.eq_ignore_ascii_case(&wanted))?
     };
     Some(if ty == "relation" {

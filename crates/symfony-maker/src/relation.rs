@@ -22,7 +22,7 @@
 //! itself, and its queries are on it already.
 
 use crate::MakeError;
-use crate::naming::{Field, Names, check_identifier, plural, singular, to_snake};
+use crate::naming::{self, Field, Names, check_identifier, plural, singular, to_snake};
 
 /// How many entities each side relates to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,7 +244,10 @@ impl Property {
         let field = Field::parse(input)?;
         Ok(match Relation::parse(&field.name, &field.ty)? {
             Some(relation) => Self::Relation(relation),
-            None => Self::Field(field),
+            None => {
+                naming::check_field_type(&field.name, &field.ty)?;
+                Self::Field(field)
+            }
         })
     }
 
@@ -310,6 +313,44 @@ mod tests {
                 ty: "Vec<String>".to_owned()
             }))
         );
+    }
+
+    #[test]
+    fn a_field_has_a_type_of_the_list() {
+        let field = |name: &str, ty: &str| {
+            Ok(Property::Field(Field {
+                name: name.to_owned(),
+                ty: ty.to_owned(),
+            }))
+        };
+        assert_eq!(Property::parse("title"), field("title", "String"));
+        assert_eq!(
+            Property::parse("price:Option<f64>"),
+            field("price", "Option<f64>")
+        );
+        assert_eq!(
+            Property::parse("tags:Vec<String>"),
+            field("tags", "Vec<String>")
+        );
+        let invalid = |ty: &str| {
+            Err(MakeError::InvalidType {
+                field: "title".to_owned(),
+                ty: ty.to_owned(),
+            })
+        };
+        for ty in [
+            "String }\nfn owned() {}",
+            "HashMap<String, String>",
+            "Option<Option<f64>>",
+            "Option<>",
+            "string",
+        ] {
+            assert_eq!(Property::parse(&format!("title:{ty}")), invalid(ty), "{ty}");
+        }
+        assert!(matches!(
+            Property::parse("author:ManyToOne<Author>"),
+            Ok(Property::Relation(_))
+        ));
     }
 
     #[test]

@@ -256,6 +256,22 @@ fn a_relation_to_an_unknown_entity_changes_no_file() {
 }
 
 #[test]
+fn a_field_type_out_of_the_list_changes_no_file() {
+    let dir = project("maker-invalid-type");
+    let entities = read(&dir.join("src/Entity/mod.rs"));
+    assert_eq!(
+        make_entity(&dir, "Book", &strings(&["title:String }\nfn owned() {}"])),
+        Err(MakeError::InvalidType {
+            field: "title".to_owned(),
+            ty: "String }\nfn owned() {}".to_owned(),
+        })
+    );
+    assert!(!dir.join("src/Entity/book.rs").exists());
+    assert!(!dir.join("src/Repository/book_repository.rs").exists());
+    assert_eq!(read(&dir.join("src/Entity/mod.rs")), entities);
+}
+
+#[test]
 fn two_repositories_cannot_hold_each_other() {
     let dir = project("maker-cycle");
     make_entity(&dir, "Author", &[]).expect("make:entity Author");

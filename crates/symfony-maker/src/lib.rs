@@ -69,6 +69,11 @@ pub enum MakeError {
     IdField,
     #[error("the field `{0}` has no type")]
     MissingType(String),
+    #[error(
+        "`{ty}` is not a type for the field `{field}`: use {}, an Option of one of them, or a relation",
+        naming::FIELD_TYPE_NAMES.join(", ")
+    )]
+    InvalidType { field: String, ty: String },
     #[error("{0} already exists")]
     Exists(String),
     #[error("{0} not found: the command follows the skeleton's layout")]

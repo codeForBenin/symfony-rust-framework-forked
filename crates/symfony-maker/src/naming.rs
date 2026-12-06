@@ -13,6 +13,38 @@ const KEYWORDS: &[&str] = &[
     "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
 
+/// The types a field of `make:entity` may have, besides an `Option` of
+/// one of them; the prompt offers the same list.
+pub(crate) const FIELD_TYPE_NAMES: &[&str] = &[
+    "String",
+    "bool",
+    "i32",
+    "i64",
+    "u32",
+    "u64",
+    "f32",
+    "f64",
+    "char",
+    "Vec<String>",
+];
+
+/// Allows one of [`FIELD_TYPE_NAMES`], or a single `Option` of one: the
+/// type is pasted into the entity's struct, so nothing else may get in.
+pub(crate) fn check_field_type(field: &str, ty: &str) -> Result<(), MakeError> {
+    let inner = ty
+        .strip_prefix("Option<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(ty);
+    if FIELD_TYPE_NAMES.contains(&inner) {
+        Ok(())
+    } else {
+        Err(MakeError::InvalidType {
+            field: field.to_owned(),
+            ty: ty.to_owned(),
+        })
+    }
+}
+
 /// A name given on the command line, as a module and as a type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Names {
